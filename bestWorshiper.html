@@ -856,7 +856,7 @@ const APP_SOURCE = '<!DOCTYPE html>\n' + document.documentElement.outerHTML;
 // ═══════════════════════════════════════════════════════════
 // APP VERSION
 // ═══════════════════════════════════════════════════════════
-const APP_VERSION = '2.11.2';
+const APP_VERSION = '2.11.3';
 
 // ═══════════════════════════════════════════════════════════
 // INDEXEDDB LAYER
@@ -2719,6 +2719,7 @@ const ceremony = {
   audio: null,
   drumStop: null,
   spin: null,    // the roulette across the grid, while it runs
+  goingBack: false,  // set while stepping back, so a reveal shows its result without replaying
 };
 
 /**
@@ -2797,6 +2798,15 @@ function advanceCeremony() {
   if (ceremony.step >= ceremony.plan.length - 1) { closeCeremony(); return; }
   ceremony.step++;
   renderCeremony();
+}
+
+/** One beat back, for a clicker's back button. A roulette stepped back onto shows where it landed. */
+function backCeremony() {
+  stopRoulette();
+  if (ceremony.step <= 0) return;
+  ceremony.step--;
+  ceremony.goingBack = true;
+  try { renderCeremony(); } finally { ceremony.goingBack = false; }
 }
 
 function renderCeremony() {
@@ -2917,6 +2927,10 @@ function renderCeremonyGrid(s) {
     hint.textContent = 'Tap to start the reveals';
   } else if (s.kind === 'ready') {
     hint.textContent = 'Tap to spin';
+  } else if (ceremony.goingBack) {
+    grid.querySelector(`.cm-nominee[data-id="${ceremony.winners[s.index].id}"]`).classList.add('land');
+    stage.querySelector('.cm-dim').textContent = '';
+    hint.textContent = s.index + 1 < total ? 'Tap for the next one' : 'Tap to finish';
   } else {
     hint.textContent = '';
     startGridSpin(grid, s.index, revealed);
@@ -3198,12 +3212,30 @@ document.getElementById('ceremony').addEventListener('click', e => {
   if (e.target.closest('.ceremony-top')) return;
   advanceCeremony();
 });
+// Clickers that act as a mouse send a right click for "back".
+document.getElementById('ceremony').addEventListener('contextmenu', e => {
+  e.preventDefault();
+  backCeremony();
+});
 document.getElementById('ceremony-close').addEventListener('click', closeCeremony);
 document.getElementById('ceremony-sound').addEventListener('click', toggleCeremonySound);
+// Presentation clickers send different keys: most send PageDown/PageUp, some the
+// arrow keys, a few N/P. Take them all; name any other key on screen so a clicker
+// that sends something else can be added.
+const CEREMONY_NEXT_KEYS = [' ', 'Enter', 'ArrowRight', 'ArrowDown', 'PageDown', 'n', 'N'];
+const CEREMONY_BACK_KEYS = ['ArrowLeft', 'ArrowUp', 'PageUp', 'Backspace', 'p', 'P'];
 document.addEventListener('keydown', e => {
   if (document.getElementById('ceremony').classList.contains('hidden')) return;
   if (e.key === 'Escape') { closeCeremony(); e.preventDefault(); }
-  else if ([' ', 'Enter', 'ArrowRight', 'PageDown'].includes(e.key)) { advanceCeremony(); e.preventDefault(); }
+  else if (CEREMONY_NEXT_KEYS.includes(e.key)) { advanceCeremony(); e.preventDefault(); }
+  else if (CEREMONY_BACK_KEYS.includes(e.key)) { backCeremony(); e.preventDefault(); }
+  else if (e.key === 'F5' && window.CEREMONY_FILE) {
+    // A clicker's "start show" button sends F5, which would reload the file back to the title.
+    e.preventDefault();
+    showToast('F5 is ignored here so the ceremony keeps its place.');
+  } else if (!['Shift', 'Control', 'Alt', 'Meta', 'F11', 'Tab'].includes(e.key)) {
+    showToast(`Key "${e.key}" does nothing here. Next: → PageDown Enter · Back: ← PageUp`);
+  }
 });
 
 document.getElementById('kids-search').addEventListener('input', renderKidsTab);
