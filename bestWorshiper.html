@@ -637,8 +637,12 @@ body.ceremony-file #ceremony-close { visibility: hidden; }
         </select>
         <input type="text" id="kids-search" placeholder="Search name (optional)">
         <label class="chk-inline"><input type="checkbox" id="kids-show-inactive"> Include inactive</label>
-        <button id="kids-text-btn" class="btn" title="One child per line: Korean name, English name — in the order shown">⬇ Names .txt</button>
-        <button id="kids-details-btn" class="btn" title="Names, birthday, memo and more for each child, as readable text">⬇ Details .txt</button>
+        <select id="kids-export-kind" title="What to download, in the order shown">
+          <option value="names">Names (.txt)</option>
+          <option value="details">Details (.txt)</option>
+          <option value="photos">Details with photos (.html)</option>
+        </select>
+        <button id="kids-export-btn" class="btn">⬇ Download</button>
         <button id="kid-add-btn" class="btn accent">+ Add child</button>
       </div>
     </div>
@@ -856,7 +860,7 @@ const APP_SOURCE = '<!DOCTYPE html>\n' + document.documentElement.outerHTML;
 // ═══════════════════════════════════════════════════════════
 // APP VERSION
 // ═══════════════════════════════════════════════════════════
-const APP_VERSION = '2.11.2';
+const APP_VERSION = '2.12.0';
 
 // ═══════════════════════════════════════════════════════════
 // INDEXEDDB LAYER
@@ -2081,6 +2085,80 @@ function downloadKidsDetails() {
   );
 }
 
+/**
+ * Everything about each child with their photo, as one web page that opens in
+ * any browser and prints to PDF. Photos go in as small square JPEGs; a video
+ * profile gives its first frame.
+ */
+async function downloadKidsPhotoSheet() {
+  const kids = kidsForText();
+  if (kids.length === 0) { showToast('No children to save.'); return; }
+  const btn = document.getElementById('kids-export-btn');
+  btn.disabled = true;
+  try {
+    const cards = [];
+    for (let i = 0; i < kids.length; i++) {
+      const k = kids[i];
+      showToast(`Preparing photos… ${i + 1}/${kids.length}`);
+      const jpeg = await photoForSlide(k, 360);
+      const wins = state.weeks.filter(w => w.winnerIds.includes(k.id)).length;
+      const other = otherName(k);
+      const row = (label, value) => `<tr><th>${label}</th><td>${value}</td></tr>`;
+      cards.push(`
+  <div class="card${k.active ? '' : ' inactive'}">
+    ${jpeg ? `<img src="data:image/jpeg;base64,${base64FromBytes(jpeg)}" alt="">` : '<div class="nophoto">🧒</div>'}
+    <h2>${escapeHtml(k.name)}${other ? ` <small>${escapeHtml(other)}</small>` : ''}</h2>
+    <table>
+      ${row('Korean name', escapeHtml(k.koreanName || '-'))}
+      ${row('English name', escapeHtml(k.englishName || '-'))}
+      ${row('Main name', k.mainName === 'english' ? 'English' : 'Korean')}
+      ${row('Birthday', escapeHtml(k.birthday || '-'))}
+      ${row('Active', k.active ? 'yes' : 'no')}
+      ${row('Chosen', `${wins} time${wins === 1 ? '' : 's'}`)}
+    </table>
+    ${k.memo ? `<div class="memo">${escapeHtml(k.memo)}</div>` : ''}
+  </div>`);
+    }
+    const page = `<!DOCTYPE html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>bestWorshiper — children · ${todayStr()}</title>
+<style>
+  body { font-family: 'Segoe UI', 'Malgun Gothic', system-ui, sans-serif; margin: 24px; color: #1d2030; background: #fff; }
+  h1 { font-size: 22px; margin: 0 0 16px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 16px; }
+  .card { border: 1px solid #d5d8e3; border-radius: 12px; padding: 12px; break-inside: avoid; page-break-inside: avoid; }
+  .card.inactive { opacity: 0.6; }
+  .card img, .nophoto { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 8px; display: block; }
+  .nophoto { background: #eef0f5; display: flex; align-items: center; justify-content: center; font-size: 64px; }
+  h2 { font-size: 18px; margin: 10px 0 6px; }
+  h2 small { font-weight: 400; color: #6b6f80; font-size: 14px; }
+  table { width: 100%; font-size: 13px; border-collapse: collapse; }
+  th { text-align: left; color: #6b6f80; font-weight: 500; width: 42%; padding: 1px 0; }
+  .memo { margin-top: 8px; padding: 8px; background: #fff8dc; border-radius: 6px; font-size: 13px; white-space: pre-wrap; }
+  @media print { body { margin: 0; } .grid { grid-template-columns: repeat(3, 1fr); } }
+</style></head>
+<body>
+<h1>bestWorshiper — children (${kids.length}) · ${todayStr()}</h1>
+<div class="grid">${cards.join('')}
+</div>
+</body></html>
+`;
+    saveToDevice(`bestWorshiper_children_${todayStr()}.html`, page, 'text/html');
+  } catch (e) {
+    console.error(e);
+    showToast('Could not make the photo sheet: ' + (e.message || e));
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function downloadKidsExport() {
+  const kind = document.getElementById('kids-export-kind').value;
+  if (kind === 'names') downloadKidsText();
+  else if (kind === 'details') downloadKidsDetails();
+  else downloadKidsPhotoSheet();
+}
+
 function downloadHistoryText() {
   saveToDevice(
     `bestWorshiper_history_${todayStr()}.txt`,
@@ -2719,6 +2797,7 @@ const ceremony = {
   audio: null,
   drumStop: null,
   spin: null,    // the roulette across the grid, while it runs
+  goingBack: false,  // set while stepping back, so a reveal shows its result without replaying
 };
 
 /**
@@ -2797,6 +2876,15 @@ function advanceCeremony() {
   if (ceremony.step >= ceremony.plan.length - 1) { closeCeremony(); return; }
   ceremony.step++;
   renderCeremony();
+}
+
+/** One beat back, for a clicker's back button. A roulette stepped back onto shows where it landed. */
+function backCeremony() {
+  stopRoulette();
+  if (ceremony.step <= 0) return;
+  ceremony.step--;
+  ceremony.goingBack = true;
+  try { renderCeremony(); } finally { ceremony.goingBack = false; }
 }
 
 function renderCeremony() {
@@ -2917,6 +3005,10 @@ function renderCeremonyGrid(s) {
     hint.textContent = 'Tap to start the reveals';
   } else if (s.kind === 'ready') {
     hint.textContent = 'Tap to spin';
+  } else if (ceremony.goingBack) {
+    grid.querySelector(`.cm-nominee[data-id="${ceremony.winners[s.index].id}"]`).classList.add('land');
+    stage.querySelector('.cm-dim').textContent = '';
+    hint.textContent = s.index + 1 < total ? 'Tap for the next one' : 'Tap to finish';
   } else {
     hint.textContent = '';
     startGridSpin(grid, s.index, revealed);
@@ -3198,19 +3290,36 @@ document.getElementById('ceremony').addEventListener('click', e => {
   if (e.target.closest('.ceremony-top')) return;
   advanceCeremony();
 });
+// Clickers that act as a mouse send a right click for "back".
+document.getElementById('ceremony').addEventListener('contextmenu', e => {
+  e.preventDefault();
+  backCeremony();
+});
 document.getElementById('ceremony-close').addEventListener('click', closeCeremony);
 document.getElementById('ceremony-sound').addEventListener('click', toggleCeremonySound);
+// Presentation clickers send different keys: most send PageDown/PageUp, some the
+// arrow keys, a few N/P. Take them all; name any other key on screen so a clicker
+// that sends something else can be added.
+const CEREMONY_NEXT_KEYS = [' ', 'Enter', 'ArrowRight', 'ArrowDown', 'PageDown', 'n', 'N'];
+const CEREMONY_BACK_KEYS = ['ArrowLeft', 'ArrowUp', 'PageUp', 'Backspace', 'p', 'P'];
 document.addEventListener('keydown', e => {
   if (document.getElementById('ceremony').classList.contains('hidden')) return;
   if (e.key === 'Escape') { closeCeremony(); e.preventDefault(); }
-  else if ([' ', 'Enter', 'ArrowRight', 'PageDown'].includes(e.key)) { advanceCeremony(); e.preventDefault(); }
+  else if (CEREMONY_NEXT_KEYS.includes(e.key)) { advanceCeremony(); e.preventDefault(); }
+  else if (CEREMONY_BACK_KEYS.includes(e.key)) { backCeremony(); e.preventDefault(); }
+  else if (e.key === 'F5' && window.CEREMONY_FILE) {
+    // A clicker's "start show" button sends F5, which would reload the file back to the title.
+    e.preventDefault();
+    showToast('F5 is ignored here so the ceremony keeps its place.');
+  } else if (!['Shift', 'Control', 'Alt', 'Meta', 'F11', 'Tab'].includes(e.key)) {
+    showToast(`Key "${e.key}" does nothing here. Next: → PageDown Enter · Back: ← PageUp`);
+  }
 });
 
 document.getElementById('kids-search').addEventListener('input', renderKidsTab);
-document.getElementById('kids-text-btn').addEventListener('click', downloadKidsText);
+document.getElementById('kids-export-btn').addEventListener('click', downloadKidsExport);
 document.getElementById('intro-image-input').addEventListener('change', changeIntroImage);
 document.getElementById('intro-image-reset').addEventListener('click', resetIntroImage);
-document.getElementById('kids-details-btn').addEventListener('click', downloadKidsDetails);
 document.getElementById('kids-sort-mode').addEventListener('change', e => {
   state.kidsSortMode = e.target.value;
   renderKidsTab();
