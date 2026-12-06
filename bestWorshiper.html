@@ -889,7 +889,7 @@ const APP_SOURCE = '<!DOCTYPE html>\n' + document.documentElement.outerHTML;
 // ═══════════════════════════════════════════════════════════
 // APP VERSION
 // ═══════════════════════════════════════════════════════════
-const APP_VERSION = '2.13.0';
+const APP_VERSION = '2.13.1';
 
 // ═══════════════════════════════════════════════════════════
 // INDEXEDDB LAYER
@@ -3420,6 +3420,15 @@ async function ghSha(cfg, path) {
   return (await resp.json()).sha;
 }
 
+/** File names in a folder → sha (empty when the folder does not exist yet). */
+async function ghListDir(cfg, path) {
+  const resp = await ghFetch(cfg, 'GET', path);
+  if (resp.status === 404) return new Map();
+  if (!resp.ok) await ghFail(resp, cfg);
+  const list = await resp.json();
+  return new Map((Array.isArray(list) ? list : []).map(f => [f.name, f.sha]));
+}
+
 async function ghGetBlob(cfg, path) {
   const resp = await ghFetch(cfg, 'GET', path, { raw: true });
   if (resp.status === 404) return null;
@@ -3648,20 +3657,16 @@ async function rosterSyncOnce(cfg) {
   const kidByUid = new Map(kids.filter(k => k.uid).map(k => [k.uid, k]));
   for (const [id, r] of plan.upserts) if (id != null && kidsById.has(id)) kidByUid.set(r.uid, kidsById.get(id));
 
-  // 1) Up to GitHub: old photos out, new photos in, then roster.json.
+  // 1) roster.json first, so the list lands in seconds and every child keeps its uid even if
+  //    the photo uploads below are cut short. Photos follow and resume on the next sync.
   const out = new Map(plan.remote.map(r => [r.uid, r]));
+  for (const uid of plan.uploads) {
+    const k = kidByUid.get(uid);
+    if (k && k.media) out.set(uid, { ...out.get(uid), media: `media/${uid}.${extOfBlob(k.media, k.mediaType)}` });
+  }
   let media = 0;
   if (plan.changed) {
-    for (const path of plan.mediaDeletes) { try { await ghDelete(cfg, path, `Remove photo ${path}`); } catch (e) { console.warn(e); } }
-    for (const uid of plan.uploads) {
-      const k = kidByUid.get(uid);
-      if (!k || !k.media) continue;
-      const path = `media/${uid}.${extOfBlob(k.media, k.mediaType)}`;
-      const sha = await ghSha(cfg, path);
-      await ghPut(cfg, path, bytesToB64(new Uint8Array(await k.media.arrayBuffer())), `Photo: ${k.name}`, sha);
-      out.set(uid, { ...out.get(uid), media: path });
-      media++;
-    }
+    setRosterStatus('Saving the roster…');
     const students = [...out.values()].sort((a, b) => (a.nameKo || '').localeCompare(b.nameKo || '', 'ko'));
     const json = JSON.stringify({
       format: 1, updatedAt: new Date(now).toISOString(), updatedBy: `bestWorshiper v${APP_VERSION}`, students,
@@ -3670,7 +3675,7 @@ async function rosterSyncOnce(cfg) {
     await ghPut(cfg, ROSTER_PATH, bytesToB64(new TextEncoder().encode(json)), 'Roster sync (bestWorshiper)', file ? file.sha : undefined);
   }
 
-  // 2) Into this device.
+  // 2) Into this device (uids are stored right away, so an interrupted sync picks up where it stopped).
   let added = 0, updated = 0, removed = 0;
   let order = kids.reduce((m, k) => Math.max(m, getSortOrder(k)), -1) + 1;
   const fromRoster = (k, r) => {
@@ -3706,12 +3711,31 @@ async function rosterSyncOnce(cfg) {
   for (const uid of tombstones) remaining.delete(uid);
   await dbPut('settings', { key: 'rosterTombstones', value: [...remaining] });
   state.settings.rosterTombstones = [...remaining];
+  if (added || updated || removed) { await loadAll(); refreshAllTabs(); }
 
-  // 3) Photos and videos down: any child whose photo differs from the roster's.
-  for (const k of await dbGetAll('kids')) {
+  // 3) Photos up: any photo of ours the roster lists but the repository lacks (or that changed).
+  for (const path of plan.mediaDeletes) { try { await ghDelete(cfg, path, `Remove photo ${path}`); } catch (e) { console.warn(e); } }
+  const inRepo = await ghListDir(cfg, 'media');
+  const toUpload = (await dbGetAll('kids')).filter(k => {
     const r = k.uid ? out.get(k.uid) : null;
-    if (!r || r.deleted || !r.media || !r.mediaHash) continue;
-    if (k.mediaHash === r.mediaHash && k.media) continue;
+    return r && !r.deleted && r.media && k.media && k.mediaHash && k.mediaHash === r.mediaHash &&
+      (plan.uploads.has(k.uid) || !inRepo.has(r.media.split('/').pop()));
+  });
+  for (let i = 0; i < toUpload.length; i++) {
+    const k = toUpload[i], r = out.get(k.uid);
+    setRosterStatus(`Uploading photos ${i + 1}/${toUpload.length}… keep the app open`);
+    await ghPut(cfg, r.media, bytesToB64(new Uint8Array(await k.media.arrayBuffer())), `Photo: ${k.name}`, inRepo.get(r.media.split('/').pop()));
+    media++;
+  }
+
+  // 4) Photos down: any child whose photo differs from the roster's (not yet uploaded ones wait for next time).
+  const toDownload = (await dbGetAll('kids')).filter(k => {
+    const r = k.uid ? out.get(k.uid) : null;
+    return r && !r.deleted && r.media && r.mediaHash && !(k.mediaHash === r.mediaHash && k.media);
+  });
+  for (let i = 0; i < toDownload.length; i++) {
+    const k = toDownload[i], r = out.get(k.uid);
+    setRosterStatus(`Downloading photos ${i + 1}/${toDownload.length}…`);
     const blob = await ghGetBlob(cfg, r.media);
     if (!blob) continue;
     await dbPut('kids', { ...k, media: blob, mediaType: r.mediaType || (blob.type.startsWith('video/') ? 'video' : 'image'), mediaHash: r.mediaHash });
