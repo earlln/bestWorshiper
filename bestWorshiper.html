@@ -90,7 +90,7 @@ body {
 }
 .card h3 { font-size: 14px; margin-bottom: 10px; }
 
-input[type="text"], input[type="date"], input[type="number"], input[type="file"] {
+input[type="text"], input[type="password"], input[type="date"], input[type="number"], input[type="file"] {
   background: var(--surface2);
   border: 1px solid var(--border);
   color: var(--text);
@@ -820,6 +820,35 @@ body.ceremony-file #ceremony-close { visibility: hidden; }
         </div>
       </div>
       <div class="card">
+        <h3>👥 Shared roster (GitHub)</h3>
+        <p class="hint">Keeps the children list and their photos in a <b>private</b> GitHub repository shared with the
+        EM-CLASS app. Adding, editing or deleting a child here or there reaches the other side. It syncs when the app
+        opens, after you edit a child, and on <b>Sync now</b>.</p>
+        <div class="setting-row">
+          <div class="setting-key">Owner</div>
+          <div><input type="text" id="roster-owner" style="width:170px" autocomplete="off"></div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-key">Repository</div>
+          <div><input type="text" id="roster-repo" style="width:170px" autocomplete="off"></div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-key">Branch</div>
+          <div><input type="text" id="roster-branch" style="width:170px" autocomplete="off"></div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-key">Token</div>
+          <div><input type="password" id="roster-token" style="width:170px" autocomplete="off"></div>
+        </div>
+        <p class="hint">A fine-grained token with <b>Contents: Read and write</b> on that repository. It stays on this
+        device and is left out of backups.</p>
+        <div class="row-actions" style="margin-top:10px">
+          <button id="roster-save-btn" class="btn">Save</button>
+          <button id="roster-sync-btn" class="btn accent">⇅ Sync now</button>
+        </div>
+        <p class="hint" id="roster-status" style="margin-top:8px"></p>
+      </div>
+      <div class="card">
         <h3>Version</h3>
         <div class="setting-row">
           <div class="setting-key">App version</div>
@@ -860,7 +889,7 @@ const APP_SOURCE = '<!DOCTYPE html>\n' + document.documentElement.outerHTML;
 // ═══════════════════════════════════════════════════════════
 // APP VERSION
 // ═══════════════════════════════════════════════════════════
-const APP_VERSION = '2.12.0';
+const APP_VERSION = '2.13.0';
 
 // ═══════════════════════════════════════════════════════════
 // INDEXEDDB LAYER
@@ -1712,22 +1741,31 @@ async function saveKid() {
   const active = document.getElementById('kid-active-input').checked;
   const birthday = document.getElementById('kid-birthday-input').value;   // YYYY-MM-DD, or '' when not given
 
+  // updatedAt lets the shared roster tell which side changed a child last.
   if (state.editingKidId) {
     const k = kidById(state.editingKidId);
-    const rec = { id: k.id, name, koreanName, englishName, mainName, birthday, memo, active, media: k.media, mediaType: k.mediaType, sortOrder: getSortOrder(k), createdAt: k.createdAt };
-    if (state.kidMediaFile === null) { rec.media = null; rec.mediaType = null; }
-    else if (state.kidMediaFile instanceof File) { rec.media = state.kidMediaFile; rec.mediaType = state.kidMediaFile.type.startsWith('video/') ? 'video' : 'image'; }
+    // Spread first so fields only the shared roster knows (uid, school, phone …) survive the edit.
+    const rec = { ...k, name, koreanName, englishName, mainName, birthday, memo, active, sortOrder: getSortOrder(k), updatedAt: Date.now() };
+    if (state.kidMediaFile === null) { rec.media = null; rec.mediaType = null; rec.mediaHash = ''; }
+    else if (state.kidMediaFile instanceof File) await setKidMedia(rec, state.kidMediaFile);
     await dbPut('kids', rec);
   } else {
     const maxOrder = state.kids.reduce((m, k) => Math.max(m, getSortOrder(k)), -1);
-    const rec = { name, koreanName, englishName, mainName, birthday, memo, active: true, media: null, mediaType: null, sortOrder: maxOrder + 1, createdAt: Date.now() };
-    if (state.kidMediaFile instanceof File) { rec.media = state.kidMediaFile; rec.mediaType = state.kidMediaFile.type.startsWith('video/') ? 'video' : 'image'; }
+    const rec = { name, koreanName, englishName, mainName, birthday, memo, active: true, media: null, mediaType: null, mediaHash: '', sortOrder: maxOrder + 1, createdAt: Date.now(), updatedAt: Date.now() };
+    if (state.kidMediaFile instanceof File) await setKidMedia(rec, state.kidMediaFile);
     await dbAdd('kids', rec);
   }
   await loadAll();
   closeKidModal();
   renderKidsTab();
   showToast('Saved.');
+  rosterSyncQuietly();
+}
+
+async function setKidMedia(rec, file) {
+  rec.media = file;
+  rec.mediaType = file.type.startsWith('video/') ? 'video' : 'image';
+  rec.mediaHash = await sha256Hex(file);
 }
 
 async function deleteKid(kidId) {
@@ -1738,16 +1776,19 @@ async function deleteKid(kidId) {
       if (!confirm(`Permanently delete "${k.name}"? This cannot be undone.`)) return;
       await dbDelete('kids', kidId);
       state.points.filter(p => p.kidId === kidId).forEach(p => dbDelete('points', p.id));
+      await rosterRemember(k);
     } else {
-      await dbPut('kids', { ...k, active: false });
+      await dbPut('kids', { ...k, active: false, updatedAt: Date.now() });
     }
   } else {
     if (!confirm(`Delete "${k.name}"?`)) return;
     await dbDelete('kids', kidId);
+    await rosterRemember(k);
   }
   await loadAll();
   renderKidsTab();
   showToast('Done.');
+  rosterSyncQuietly();
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -2001,7 +2042,7 @@ async function applyHistoryText(text, starlessMeansWinners) {
   for (const name of newNames) {
     const id = await dbAdd('kids', {
       name, koreanName: name, englishName: '', mainName: 'korean', active: true, media: null, mediaType: null,
-      sortOrder: order++, createdAt: Date.now(),
+      sortOrder: order++, createdAt: Date.now(), updatedAt: Date.now(),
     });
     known.set(name, id);
   }
@@ -2260,6 +2301,7 @@ window.onDestinationPicked = () => {
 };
 
 function renderSettingsTab() {
+  renderRosterSettings();
   document.getElementById('intro-image-preview').src = introImageURL();
   document.getElementById('intro-image-reset').classList.toggle('hidden', !state.settings.introImage);
   renderDestination();
@@ -2374,7 +2416,7 @@ async function exportData() {
       showToast(`Exporting backup… ${i + 1}/${state.kids.length}`);
     }
     out.write(`],"weeks":${JSON.stringify(state.weeks)},"points":${JSON.stringify(state.points)},` +
-      `"settings":${JSON.stringify(state.settings)}}`);
+      `"settings":${JSON.stringify(settingsForBackup())}}`);
     out.finish();
   } catch (e) {
     console.error('backup export failed', e);
@@ -2452,13 +2494,22 @@ async function importData(file) {
   }
   if (!confirm('Importing replaces everything currently stored. Continue?')) return;
 
+  // The token never travels in a backup, so keep the one this device already has.
+  const keptSecrets = SECRET_SETTINGS.filter(k => state.settings[k] != null).map(k => ({ key: k, value: state.settings[k] }));
   await dbClear('kids'); await dbClear('weeks'); await dbClear('points'); await dbClear('settings');
+  for (const s of keptSecrets) await dbPut('settings', s);
 
   const idMap = new Map();
   for (const k of (data.kids || [])) {
     const media = k.media ? await base64ToBlob(k.media) : null;
     const n = withNames(k);
-    const newId = await dbAdd('kids', { name: k.name, koreanName: n.koreanName, englishName: n.englishName, mainName: n.mainName, birthday: k.birthday || '', memo: k.memo || '', active: k.active, media, mediaType: k.mediaType || null, sortOrder: k.sortOrder, createdAt: k.createdAt || Date.now() });
+    const newId = await dbAdd('kids', {
+      name: k.name, koreanName: n.koreanName, englishName: n.englishName, mainName: n.mainName, birthday: k.birthday || '', memo: k.memo || '',
+      active: k.active, media, mediaType: k.mediaType || null, sortOrder: k.sortOrder, createdAt: k.createdAt || Date.now(),
+      // Shared-roster fields, when the backup has them.
+      uid: k.uid || '', updatedAt: k.updatedAt || 0, mediaHash: media ? (k.mediaHash || '') : '',
+      school: k.school || '', grade: k.grade || '', phone: k.phone || '', classOverride: k.classOverride || '',
+    });
     idMap.set(k.id, newId);
   }
   for (const w of (data.weeks || [])) {
@@ -3219,6 +3270,457 @@ function refreshAllTabs() {
 }
 
 // ═══════════════════════════════════════════════════════════
+// SHARED ROSTER (GitHub)
+//
+// The children list and their photos also live in a private GitHub repository
+// (roster.json + media/<uid>.<ext>) that the EM-CLASS Android app reads and
+// writes too. Each child carries a uid and an updatedAt; on sync the side that
+// changed a child last wins. A child deleted on one side is left in roster.json
+// as { deleted: true } so the other side deletes it as well.
+//
+// Keep rosterPlan() in step with RosterMerge.plan() in EM-CLASS (Roster.kt).
+// ═══════════════════════════════════════════════════════════
+const ROSTER_PATH = 'roster.json';
+const ROSTER_DEFAULTS = { rosterOwner: 'HanamChurch', rosterRepo: 'EM-roster', rosterBranch: 'main' };
+/** Settings that never leave this device (left out of backups). */
+const SECRET_SETTINGS = ['rosterToken'];
+let rosterBusy = false;
+
+function settingsForBackup() {
+  const out = { ...state.settings };
+  for (const k of SECRET_SETTINGS) delete out[k];
+  return out;
+}
+
+function rosterSetting(key) {
+  return state.settings[key] ?? ROSTER_DEFAULTS[key] ?? '';
+}
+
+function rosterCfg() {
+  const token = state.settings.rosterToken || '';
+  const owner = rosterSetting('rosterOwner').trim();
+  const repo = rosterSetting('rosterRepo').trim();
+  const branch = rosterSetting('rosterBranch').trim() || 'main';
+  if (!token || !owner || !repo) return null;
+  return { owner, repo, branch, token };
+}
+
+function renderRosterSettings() {
+  document.getElementById('roster-owner').value = rosterSetting('rosterOwner');
+  document.getElementById('roster-repo').value = rosterSetting('rosterRepo');
+  document.getElementById('roster-branch').value = rosterSetting('rosterBranch');
+  const tokenInput = document.getElementById('roster-token');
+  tokenInput.value = '';
+  tokenInput.placeholder = state.settings.rosterToken ? 'saved — type to replace' : 'github_pat_…';
+  setRosterStatus(state.settings.rosterLastSync || 'Not synced yet.');
+}
+
+function setRosterStatus(text) {
+  const el = document.getElementById('roster-status');
+  if (el) el.textContent = text;
+}
+
+async function saveRosterSettings() {
+  const val = id => document.getElementById(id).value.trim();
+  await dbPut('settings', { key: 'rosterOwner', value: val('roster-owner') });
+  await dbPut('settings', { key: 'rosterRepo', value: val('roster-repo') });
+  await dbPut('settings', { key: 'rosterBranch', value: val('roster-branch') || 'main' });
+  if (val('roster-token')) await dbPut('settings', { key: 'rosterToken', value: val('roster-token') });
+  await loadAll();
+  renderRosterSettings();
+}
+
+/** Remembers a deleted child so the deletion reaches the shared roster. */
+async function rosterRemember(kid) {
+  if (!kid.uid) return;
+  const list = new Set(state.settings.rosterTombstones || []);
+  list.add(kid.uid);
+  await dbPut('settings', { key: 'rosterTombstones', value: [...list] });
+}
+
+// ── GitHub contents API ──────────────────────────────────
+class GhError extends Error {
+  constructor(message, status) { super(message); this.status = status; }
+}
+
+function ghUrl(cfg, path) {
+  return `https://api.github.com/repos/${encodeURIComponent(cfg.owner)}/${encodeURIComponent(cfg.repo)}/contents/` +
+    path.split('/').filter(Boolean).map(encodeURIComponent).join('/');
+}
+
+async function ghFetch(cfg, method, path, { body, raw } = {}) {
+  const url = ghUrl(cfg, path) + (method === 'GET' ? `?ref=${encodeURIComponent(cfg.branch)}` : '');
+  const headers = {
+    Accept: raw ? 'application/vnd.github.raw' : 'application/vnd.github+json',
+    Authorization: `Bearer ${cfg.token}`,
+    'X-GitHub-Api-Version': '2022-11-28',
+  };
+  if (body) headers['Content-Type'] = 'application/json';
+  let resp;
+  try {
+    resp = await fetch(url, { method, headers, cache: 'no-store', body: body ? JSON.stringify(body) : undefined });
+  } catch (e) {
+    throw new GhError('Cannot reach GitHub. Check the internet connection.', 0);
+  }
+  return resp;
+}
+
+async function ghFail(resp, cfg) {
+  const detail = await resp.text().catch(() => '');
+  const msg = {
+    401: 'The token is wrong or has expired.',
+    403: `The token cannot write to ${cfg.repo} (needs Contents: Read and write).`,
+    404: `Repository ${cfg.owner}/${cfg.repo} (branch ${cfg.branch}) not found, or the token cannot see it.`,
+  }[resp.status] || `GitHub error ${resp.status} ${detail.slice(0, 120)}`;
+  throw new GhError(msg, resp.status);
+}
+
+function b64ToBytes(b64) {
+  const bin = atob(b64.replace(/\s/g, ''));
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+function bytesToB64(bytes) {
+  let bin = '';
+  const CHUNK = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+  return btoa(bin);
+}
+
+/** @returns {{ text: string, sha: string } | null} null when the file does not exist yet */
+async function ghGetText(cfg, path) {
+  const resp = await ghFetch(cfg, 'GET', path);
+  if (resp.status === 404) {
+    // Tell a missing file from a missing repository.
+    const repo = await fetch(`https://api.github.com/repos/${encodeURIComponent(cfg.owner)}/${encodeURIComponent(cfg.repo)}`,
+      { headers: { Authorization: `Bearer ${cfg.token}` }, cache: 'no-store' });
+    if (!repo.ok) await ghFail(repo, cfg);
+    return null;
+  }
+  if (!resp.ok) await ghFail(resp, cfg);
+  const json = await resp.json();
+  let text;
+  if (json.content) {
+    text = new TextDecoder().decode(b64ToBytes(json.content));
+  } else {
+    // Over 1 MB the API leaves content out: fetch the raw file instead.
+    const rawResp = await ghFetch(cfg, 'GET', path, { raw: true });
+    if (!rawResp.ok) await ghFail(rawResp, cfg);
+    text = await rawResp.text();
+  }
+  return { text, sha: json.sha };
+}
+
+async function ghSha(cfg, path) {
+  const resp = await ghFetch(cfg, 'GET', path);
+  if (resp.status === 404) return null;
+  if (!resp.ok) await ghFail(resp, cfg);
+  return (await resp.json()).sha;
+}
+
+async function ghGetBlob(cfg, path) {
+  const resp = await ghFetch(cfg, 'GET', path, { raw: true });
+  if (resp.status === 404) return null;
+  if (!resp.ok) await ghFail(resp, cfg);
+  const buf = await resp.arrayBuffer();
+  return new Blob([buf], { type: mimeOfExt(path.split('.').pop()) });
+}
+
+/** Writes a file. With sha it only writes on top of that version (409 if someone changed it meanwhile). */
+async function ghPut(cfg, path, base64, message, sha) {
+  const body = { message, content: base64, branch: cfg.branch };
+  if (sha) body.sha = sha;
+  const resp = await ghFetch(cfg, 'PUT', path, { body });
+  if (!resp.ok) await ghFail(resp, cfg);
+}
+
+async function ghDelete(cfg, path, message) {
+  const sha = await ghSha(cfg, path);
+  if (!sha) return;
+  const resp = await ghFetch(cfg, 'DELETE', path, { body: { message, sha, branch: cfg.branch } });
+  if (!resp.ok && resp.status !== 404) await ghFail(resp, cfg);
+}
+
+// ── Media helpers ────────────────────────────────────────
+async function sha256Hex(blob) {
+  const digest = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
+  return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+const MEDIA_EXT = {
+  'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif', 'image/heic': 'heic', 'image/heif': 'heif',
+  'video/mp4': 'mp4', 'video/quicktime': 'mov', 'video/webm': 'webm', 'video/3gpp': '3gp',
+};
+function extOfBlob(blob, mediaType) {
+  return MEDIA_EXT[(blob.type || '').toLowerCase()] || (mediaType === 'video' ? 'mp4' : 'jpg');
+}
+function mimeOfExt(ext) {
+  ext = (ext || '').toLowerCase();
+  if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
+  return Object.keys(MEDIA_EXT).find(m => MEDIA_EXT[m] === ext) || 'application/octet-stream';
+}
+
+// ── Merge ────────────────────────────────────────────────
+function kidToRoster(k) {
+  return {
+    uid: k.uid || '',
+    nameKo: k.koreanName || '',
+    nameEn: k.englishName || '',
+    mainName: k.mainName === 'english' ? 'english' : 'korean',
+    birthDate: k.birthday || '',
+    school: k.school || '',
+    grade: k.grade || '',
+    phone: k.phone || '',
+    memo: k.memo || '',
+    active: !!k.active,
+    classOverride: k.classOverride || '',
+    media: '',
+    mediaType: k.mediaHash ? (k.mediaType || '') : '',
+    mediaHash: k.mediaHash || '',
+    updatedAt: k.updatedAt || 0,
+    deleted: false,
+  };
+}
+
+const ROSTER_FIELDS = ['uid', 'nameKo', 'nameEn', 'mainName', 'birthDate', 'school', 'grade', 'phone', 'memo',
+  'active', 'classOverride', 'mediaType', 'mediaHash', 'deleted'];
+function rosterNormalize(r) {
+  const out = {};
+  for (const f of ROSTER_FIELDS) out[f] = r[f] ?? (f === 'active' ? true : f === 'deleted' ? false : f === 'mainName' ? 'korean' : '');
+  out.media = r.media || '';
+  out.updatedAt = r.updatedAt || 0;
+  return out;
+}
+function rosterSame(a, b) {
+  return ROSTER_FIELDS.every(f => a[f] === b[f]);
+}
+
+function rosterNewUid() {
+  const bytes = crypto.getRandomValues(new Uint8Array(6));
+  return 's-' + [...bytes].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+/**
+ * Merges this device's children with the shared roster. The side that changed a
+ * child last wins; a child with no uid yet is matched to the roster by Korean
+ * name (English name when it has none) the first time.
+ */
+function rosterPlan(local, remote, tombstones, now) {
+  const norm = s => (s || '').replace(/ /g, '').toLowerCase();
+  const pick = (a, b) => (a && a.trim()) ? a : b;
+  const out = new Map(remote.map(r => [r.uid, r]));
+  const remoteByUid = new Map(remote.map(r => [r.uid, r]));
+  let changed = false;
+  const upserts = [], removals = [], uploads = new Set(), downloads = new Set(), mediaDeletes = new Set();
+  const linked = local.filter(i => i.s.uid);
+  const claimed = new Set(linked.map(i => i.s.uid));
+
+  const push = (s, prev) => {
+    const sameMedia = s.mediaHash === (prev ? prev.mediaHash : '');
+    if (!sameMedia && prev && prev.media) mediaDeletes.add(prev.media);
+    if (!sameMedia && s.mediaHash) uploads.add(s.uid);
+    out.set(s.uid, { ...s, media: sameMedia ? (prev ? prev.media : '') : '' });
+    changed = true;
+  };
+
+  for (const item of local.filter(i => !i.s.uid)) {
+    const l = item.s;
+    const byKo = !!norm(l.nameKo);
+    const key = byKo ? norm(l.nameKo) : norm(l.nameEn);
+    const cand = key ? remote.find(r => !r.deleted && !claimed.has(r.uid) && (byKo ? norm(r.nameKo) : norm(r.nameEn)) === key) : null;
+    if (cand) {
+      claimed.add(cand.uid);
+      const rMedia = !!cand.mediaHash;
+      const merged = {
+        ...cand,
+        nameKo: pick(cand.nameKo, l.nameKo), nameEn: pick(cand.nameEn, l.nameEn),
+        birthDate: pick(cand.birthDate, l.birthDate), school: pick(cand.school, l.school),
+        grade: pick(cand.grade, l.grade), phone: pick(cand.phone, l.phone), memo: pick(cand.memo, l.memo),
+        classOverride: pick(cand.classOverride, l.classOverride),
+        mediaType: rMedia ? cand.mediaType : l.mediaType, mediaHash: rMedia ? cand.mediaHash : l.mediaHash,
+        media: rMedia ? cand.media : '', updatedAt: now,
+      };
+      upserts.push([item.localId, merged]);
+      if (!rosterSame(merged, cand)) push(merged, cand); else out.set(cand.uid, cand);
+      if (cand.mediaHash && cand.mediaHash !== l.mediaHash) downloads.add(cand.uid);
+    } else {
+      const s = { ...l, uid: rosterNewUid(), updatedAt: Math.max(l.updatedAt, now), media: '' };
+      claimed.add(s.uid);
+      upserts.push([item.localId, s]);
+      push(s, null);
+    }
+  }
+
+  for (const item of linked) {
+    const l = item.s;
+    const r = remoteByUid.get(l.uid);
+    if (!r) push(l, null);
+    else if (r.deleted && r.updatedAt >= l.updatedAt) removals.push(l.uid);
+    else if (r.deleted) push(l, r);
+    else if (r.updatedAt > l.updatedAt) {
+      if (!rosterSame(r, l)) upserts.push([item.localId, r]);
+      if (r.mediaHash && r.mediaHash !== l.mediaHash) downloads.add(r.uid);
+    } else if (l.updatedAt > r.updatedAt && !rosterSame(l, r)) push(l, r);
+  }
+
+  for (const r of remote) {
+    if (r.deleted || claimed.has(r.uid) || tombstones.has(r.uid)) continue;
+    upserts.push([null, r]);
+    if (r.mediaHash) downloads.add(r.uid);
+  }
+
+  for (const uid of tombstones) {
+    const r = out.get(uid);
+    if (!r || r.deleted) continue;
+    if (r.media) mediaDeletes.add(r.media);
+    out.set(uid, rosterNormalize({ uid, nameKo: r.nameKo, nameEn: r.nameEn, updatedAt: now, deleted: true }));
+    changed = true;
+  }
+
+  return { remote: [...out.values()], changed, upserts, removals, uploads, downloads, mediaDeletes };
+}
+
+// ── Sync ─────────────────────────────────────────────────
+function rosterSyncQuietly() {
+  if (rosterCfg()) rosterSync({ quiet: true });
+}
+
+async function rosterSync({ quiet }) {
+  const cfg = rosterCfg();
+  if (!cfg) { if (!quiet) showToast('Enter the shared roster repository and token first.'); return; }
+  if (rosterBusy) return;
+  rosterBusy = true;
+  setRosterStatus('Syncing…');
+  if (!quiet) showToast('Syncing the shared roster…');
+  try {
+    let result;
+    for (let attempt = 0; ; attempt++) {
+      try { result = await rosterSyncOnce(cfg); break; }
+      catch (e) {
+        // Someone else saved the roster in between: fetch it again and re-merge.
+        if (e instanceof GhError && (e.status === 409 || e.status === 422) && attempt < 2) continue;
+        throw e;
+      }
+    }
+    const parts = [];
+    if (result.added) parts.push(`${result.added} added`);
+    if (result.updated) parts.push(`${result.updated} updated`);
+    if (result.removed) parts.push(`${result.removed} removed`);
+    if (result.media) parts.push(`${result.media} photo(s)`);
+    if (result.pushed) parts.push('roster saved');
+    const msg = `Synced ${new Date().toLocaleString()} · ${parts.length ? parts.join(', ') : 'no changes'}`;
+    await dbPut('settings', { key: 'rosterLastSync', value: msg });
+    state.settings.rosterLastSync = msg;
+    setRosterStatus(msg);
+    if (result.added || result.updated || result.removed || result.media) {
+      await loadAll();
+      refreshAllTabs();
+    }
+    if (!quiet) showToast('Shared roster synced.');
+  } catch (e) {
+    console.warn('roster sync failed', e);
+    const msg = `Sync failed: ${e.message || e}`;
+    setRosterStatus(msg);
+    if (!quiet) showToast(msg);
+  } finally {
+    rosterBusy = false;
+  }
+}
+
+async function rosterSyncOnce(cfg) {
+  const file = await ghGetText(cfg, ROSTER_PATH);
+  const remoteFile = file ? JSON.parse(file.text) : { format: 1, students: [] };
+  const remote = (remoteFile.students || []).map(rosterNormalize);
+
+  // Children saved before the shared roster existed have a photo but no hash yet.
+  let kids = await dbGetAll('kids');
+  for (const k of kids) {
+    if (k.media && !k.mediaHash) { k.mediaHash = await sha256Hex(k.media); await dbPut('kids', k); }
+  }
+  kids = (await dbGetAll('kids')).map(withNames);
+  const tombstones = new Set(state.settings.rosterTombstones || []);
+  const now = Date.now();
+  const plan = rosterPlan(kids.map(k => ({ localId: k.id, s: kidToRoster(k) })), remote, tombstones, now);
+
+  const kidsById = new Map(kids.map(k => [k.id, k]));
+  const kidByUid = new Map(kids.filter(k => k.uid).map(k => [k.uid, k]));
+  for (const [id, r] of plan.upserts) if (id != null && kidsById.has(id)) kidByUid.set(r.uid, kidsById.get(id));
+
+  // 1) Up to GitHub: old photos out, new photos in, then roster.json.
+  const out = new Map(plan.remote.map(r => [r.uid, r]));
+  let media = 0;
+  if (plan.changed) {
+    for (const path of plan.mediaDeletes) { try { await ghDelete(cfg, path, `Remove photo ${path}`); } catch (e) { console.warn(e); } }
+    for (const uid of plan.uploads) {
+      const k = kidByUid.get(uid);
+      if (!k || !k.media) continue;
+      const path = `media/${uid}.${extOfBlob(k.media, k.mediaType)}`;
+      const sha = await ghSha(cfg, path);
+      await ghPut(cfg, path, bytesToB64(new Uint8Array(await k.media.arrayBuffer())), `Photo: ${k.name}`, sha);
+      out.set(uid, { ...out.get(uid), media: path });
+      media++;
+    }
+    const students = [...out.values()].sort((a, b) => (a.nameKo || '').localeCompare(b.nameKo || '', 'ko'));
+    const json = JSON.stringify({
+      format: 1, updatedAt: new Date(now).toISOString(), updatedBy: `bestWorshiper v${APP_VERSION}`, students,
+    }, null, 2) + '\n';
+    // Only on top of the version read above; a 409 means start over.
+    await ghPut(cfg, ROSTER_PATH, bytesToB64(new TextEncoder().encode(json)), 'Roster sync (bestWorshiper)', file ? file.sha : undefined);
+  }
+
+  // 2) Into this device.
+  let added = 0, updated = 0, removed = 0;
+  let order = kids.reduce((m, k) => Math.max(m, getSortOrder(k)), -1) + 1;
+  const fromRoster = (k, r) => {
+    const mainName = r.mainName === 'english' ? 'english' : 'korean';
+    const name = (mainName === 'english' ? r.nameEn : r.nameKo) || r.nameKo || r.nameEn;
+    const rec = {
+      ...k, uid: r.uid, name, koreanName: r.nameKo, englishName: r.nameEn, mainName, birthday: r.birthDate, memo: r.memo,
+      active: r.active, school: r.school, grade: r.grade, phone: r.phone, classOverride: r.classOverride, updatedAt: r.updatedAt,
+    };
+    if (!r.mediaHash) { rec.media = null; rec.mediaType = null; rec.mediaHash = ''; }
+    return rec;
+  };
+  for (const [id, r] of plan.upserts) {
+    const k = id != null ? kidsById.get(id) : null;
+    if (k) { await dbPut('kids', fromRoster(k, r)); updated++; }
+    else {
+      const rec = fromRoster({ media: null, mediaType: null, mediaHash: '', sortOrder: order++, createdAt: now }, r);
+      await dbAdd('kids', rec);
+      added++;
+    }
+  }
+  for (const uid of plan.removals) {
+    const k = kidByUid.get(uid);
+    if (!k) continue;
+    const used = state.weeks.some(w => w.candidateIds.includes(k.id) || w.winnerIds.includes(k.id)) ||
+      state.points.some(p => p.kidId === k.id);
+    // A child in past records is only made inactive, so the history keeps the name.
+    if (used) { if (k.active) await dbPut('kids', { ...k, active: false }); }
+    else await dbDelete('kids', k.id);
+    removed++;
+  }
+  const remaining = new Set(state.settings.rosterTombstones || []);
+  for (const uid of tombstones) remaining.delete(uid);
+  await dbPut('settings', { key: 'rosterTombstones', value: [...remaining] });
+  state.settings.rosterTombstones = [...remaining];
+
+  // 3) Photos and videos down: any child whose photo differs from the roster's.
+  for (const k of await dbGetAll('kids')) {
+    const r = k.uid ? out.get(k.uid) : null;
+    if (!r || r.deleted || !r.media || !r.mediaHash) continue;
+    if (k.mediaHash === r.mediaHash && k.media) continue;
+    const blob = await ghGetBlob(cfg, r.media);
+    if (!blob) continue;
+    await dbPut('kids', { ...k, media: blob, mediaType: r.mediaType || (blob.type.startsWith('video/') ? 'video' : 'image'), mediaHash: r.mediaHash });
+    media++;
+  }
+  return { added, updated, removed, media, pushed: plan.changed };
+}
+
+// ═══════════════════════════════════════════════════════════
 // EVENT WIRING
 // ═══════════════════════════════════════════════════════════
 document.getElementById('tabs').addEventListener('click', e => {
@@ -3353,6 +3855,13 @@ document.getElementById('text-import-input').addEventListener('change', async e 
 
 document.getElementById('settings-save-btn').addEventListener('click', saveSettings);
 document.getElementById('export-btn').addEventListener('click', exportData);
+document.getElementById('roster-save-btn').addEventListener('click', () => saveRosterSettings().then(() => showToast('Saved.')));
+document.getElementById('roster-sync-btn').addEventListener('click', async () => {
+  await saveRosterSettings();
+  rosterSync({ quiet: false });
+});
+// Leaving the app pushes anything not yet shared.
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') rosterSyncQuietly(); });
 document.getElementById('import-input').addEventListener('change', e => {
   const f = e.target.files[0];
   if (f) importData(f);
@@ -3434,6 +3943,7 @@ const IS_ANDROID_APP = !!(window.AndroidBridge && window.AndroidBridge.saveFile)
   state.currentWeekDate = todayStr();
   loadWeekForDate(state.currentWeekDate);
   switchTab('candidates');
+  rosterSyncQuietly();
 })();
 
 // The Android build already ships its assets locally, so it needs no cache layer.

@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!-- Syncs the shared roster (children and photos) with a private GitHub repository. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
     <!-- Needed only on Android 9 and older, where saving a backup file writes
          directly to shared storage instead of going through MediaStore. -->
     <uses-permission
