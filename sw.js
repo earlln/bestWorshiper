@@ -29,6 +29,8 @@ self.addEventListener('activate', (e) => {
 
 self.addEventListener('fetch', (e) => {
   if (e.request.method !== 'GET') return;
+  // Version checks always go to the network and are never cached.
+  if (e.request.url.includes('checkver=')) return;
 
   const isHTML = e.request.mode === 'navigate' ||
                  e.request.destination === 'document' ||

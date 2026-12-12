@@ -34,6 +34,8 @@ import androidx.core.content.FileProvider;
 import androidx.documentfile.provider.DocumentFile;
 import androidx.webkit.WebViewAssetLoader;
 
+import com.earlln.bestworshiper.update.AppUpdater;
+
 import java.io.BufferedOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -182,6 +184,8 @@ public class MainActivity extends AppCompatActivity {
         });
 
         webView.addJavascriptInterface(new SaveFileBridge(), "AndroidBridge");
+        // 설정의 "↻ Check" 버튼이 앱에서는 새 APK 를 확인하도록 (update/AppUpdater.java)
+        webView.addJavascriptInterface(new UpdateBridge(), "AndroidUpdate");
 
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override
@@ -198,6 +202,27 @@ public class MainActivity extends AppCompatActivity {
             webView.loadUrl(APP_URL);
         } else {
             webView.restoreState(savedInstanceState);
+        }
+
+        // 새 버전이 GitHub Releases 에 올라왔으면 안내 창 → 누르면 받아서 설치 화면
+        AppUpdater.checkOnLaunch(this, UPDATE_REPO);
+    }
+
+    /** 앱 업데이트를 받는 GitHub 저장소 (Releases 의 bestWorshiper-v*.apk) */
+    static final String UPDATE_REPO = "earlln/bestworshiper";
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // "알 수 없는 앱 설치" 허용 화면에서 돌아오면 받아 둔 APK 설치를 이어 간다
+        AppUpdater.onResume(this);
+    }
+
+    /** 웹 화면의 "↻ Check" 버튼 → 앱 업데이트 확인 */
+    private final class UpdateBridge {
+        @JavascriptInterface
+        public void checkNow() {
+            runOnUiThread(() -> AppUpdater.checkNow(MainActivity.this, UPDATE_REPO));
         }
     }
 

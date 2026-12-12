@@ -529,6 +529,15 @@ body.ceremony-file #ceremony-close { visibility: hidden; }
   z-index: 300; opacity: 0; transition: opacity 0.3s; pointer-events: none; white-space: nowrap;
 }
 #toast.show { opacity: 1; }
+/* New-version banner (web only): shown when the deployed page is newer than this one. */
+.upbar {
+  position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%);
+  display: flex; align-items: center; gap: 12px; z-index: 290;
+  background: rgba(30,33,44,0.97); border: 1px solid var(--accent);
+  border-radius: var(--radius); padding: 10px 14px; font-size: 13px;
+  box-shadow: 0 6px 24px rgba(0,0,0,0.45); max-width: calc(100vw - 24px);
+}
+.upbar button { white-space: nowrap; }
 </style>
 </head>
 <body>
@@ -2532,22 +2541,75 @@ async function importData(file) {
   showToast('Imported.');
 }
 
+/** Reads APP_VERSION from the deployed page (null if it can't be read). */
+async function fetchLatestVersion() {
+  const resp = await fetch('bestWorshiper.html?checkver=' + Date.now(), { cache: 'no-store' });
+  if (!resp.ok) return null;
+  const m = (await resp.text()).match(/const APP_VERSION = '([^']+)'/);
+  return m ? m[1] : null;
+}
+
+/** True when version a (like 2.13.1) is newer than b. */
+function versionNewer(a, b) {
+  const pa = String(a).split('.').map(n => parseInt(n, 10) || 0);
+  const pb = String(b).split('.').map(n => parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const d = (pa[i] || 0) - (pb[i] || 0);
+    if (d) return d > 0;
+  }
+  return false;
+}
+
+/** Drops the service worker and its caches, then reloads into the new version. */
+async function applyWebUpdate() {
+  try {
+    if (navigator.serviceWorker) for (const r of await navigator.serviceWorker.getRegistrations()) await r.unregister();
+    if (window.caches) for (const k of await caches.keys()) await caches.delete(k);
+  } catch (e) {}
+  location.reload();
+}
+
 async function checkForUpdate() {
+  // In the Android app the page ships inside the APK: ask the app to look for a new APK.
+  if (window.AndroidUpdate && typeof window.AndroidUpdate.checkNow === 'function') {
+    window.AndroidUpdate.checkNow();
+    return;
+  }
   showToast('Checking for updates...');
   try {
-    const resp = await fetch('bestWorshiper.html?checkver=' + Date.now(), { cache: 'no-store' });
-    const text = await resp.text();
-    const m = text.match(/const APP_VERSION = '([^']+)'/);
-    const latest = m ? m[1] : null;
+    const latest = await fetchLatestVersion();
     if (!latest) { showToast('Could not read the version.'); return; }
-    if (latest === APP_VERSION) { showToast(`Up to date (v${APP_VERSION})`); return; }
+    if (!versionNewer(latest, APP_VERSION)) { showToast(`Up to date (v${APP_VERSION})`); return; }
     if (!confirm(`Version v${latest} is available (you have v${APP_VERSION}).\nUpdate now? Saved data is kept.`)) return;
-    for (const r of await navigator.serviceWorker.getRegistrations()) await r.unregister();
-    for (const k of await caches.keys()) await caches.delete(k);
-    location.reload(true);
+    await applyWebUpdate();
   } catch (e) {
     showToast('Update check failed — check your connection.');
   }
+}
+
+/** On open (web only): quietly check, and show a banner if a newer version is deployed. */
+async function checkWebUpdateQuietly() {
+  if (IS_ANDROID_APP || window.CEREMONY_FILE || location.protocol === 'file:') return;
+  if (document.getElementById('upbar')) return;
+  try {
+    const latest = await fetchLatestVersion();
+    if (!latest || !versionNewer(latest, APP_VERSION)) return;
+    const bar = document.createElement('div');
+    bar.id = 'upbar';
+    bar.className = 'upbar';
+    const label = document.createElement('span');
+    label.textContent = `New version v${latest} is ready. Saved data is kept.`;
+    const go = document.createElement('button');
+    go.className = 'btn small';
+    go.textContent = 'Update';
+    go.addEventListener('click', applyWebUpdate);
+    const later = document.createElement('button');
+    later.className = 'btn small';
+    later.textContent = 'Later';
+    later.addEventListener('click', () => bar.remove());
+    bar.append(label, go, later);
+    document.body.appendChild(bar);
+  } catch (e) { /* offline: try again next time */ }
 }
 
 async function resetAllData() {
@@ -3955,12 +4017,15 @@ const IS_ANDROID_APP = !!(window.AndroidBridge && window.AndroidBridge.saveFile)
   document.getElementById('settings-version-label').textContent = APP_VERSION;
 
   if (IS_ANDROID_APP) {
-    // Installed as a real app: the home-screen guide and the web update
-    // check don't apply — updates arrive as a new APK.
+    // Installed as a real app: the home-screen guide doesn't apply, and
+    // updates arrive as a new APK. Apps that can fetch it themselves keep
+    // the Check button, which then asks the app.
     document.getElementById('install-guide-card').classList.add('hidden');
-    document.getElementById('update-check-row').classList.add('hidden');
-    document.getElementById('update-hint').textContent =
-      'Installed as an Android app. A new version arrives as a new APK; saved data is kept.';
+    const appUpdates = !!(window.AndroidUpdate && window.AndroidUpdate.checkNow);
+    if (!appUpdates) document.getElementById('update-check-row').classList.add('hidden');
+    document.getElementById('update-hint').textContent = appUpdates
+      ? 'Installed as an Android app. Check downloads a new APK and opens the install screen; saved data is kept.'
+      : 'Installed as an Android app. A new version arrives as a new APK; saved data is kept.';
   }
 
   await loadAll();
@@ -3968,7 +4033,10 @@ const IS_ANDROID_APP = !!(window.AndroidBridge && window.AndroidBridge.saveFile)
   loadWeekForDate(state.currentWeekDate);
   switchTab('candidates');
   rosterSyncQuietly();
+  checkWebUpdateQuietly();
 })();
+// Coming back to a tab left open for days also looks for a new version.
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') checkWebUpdateQuietly(); });
 
 // The Android build already ships its assets locally, so it needs no cache layer.
 if ('serviceWorker' in navigator && window.isSecureContext && !IS_ANDROID_APP && !window.CEREMONY_FILE) {
